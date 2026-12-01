@@ -5,7 +5,7 @@ description: >
   security, then records a verdict that unlocks the push gate. Use when the user types /ravenwatch:review,
   or asks to "review before I push", "check my commits before pushing", "pre-push review", or "is this safe to push";
   with --full, when they ask to "review the whole repository", "audit my repo" or "check everything before I make it public".
-argument-hint: "[--since-last | --base <ref> | --worktree | --full] [--quick]"
+argument-hint: "[--since-last | --base <ref> | --worktree | --full] [--quick] [--minimal]"
 allowed-tools: Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ravenwatch.py prepare:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ravenwatch.py status), Bash(git status:*), Bash(git rev-parse:*), Read, Grep, Glob
 ---
 
@@ -27,7 +27,7 @@ Run:
 python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ravenwatch.py prepare $ARGUMENTS
 ```
 
-Argument meanings: none = commits not yet on the upstream (or first push); `--since-last` = only commits since the last review (only builds on a PASS/WARN/accepted review; after a BLOCK it falls back to the full push range); `--base <ref>` = custom base; `--worktree` = uncommitted changes (never unlocks the push gate, because no commits are reviewed); `--full` = whole repository at HEAD, not just what changed (thorough audit, e.g. before making a repo public or when adopting ravenwatch on an existing project; see **Full repository audit** below). `--quick` combines with any of these and limits the review to the core reviewers (see step 2).
+Argument meanings: none = commits not yet on the upstream (or first push); `--since-last` = only commits since the last review (only builds on a PASS/WARN/accepted review; after a BLOCK it falls back to the full push range); `--base <ref>` = custom base; `--worktree` = uncommitted changes (never unlocks the push gate, because no commits are reviewed); `--full` = whole repository at HEAD, not just what changed (thorough audit, e.g. before making a repo public or when adopting ravenwatch on an existing project; see **Full repository audit** below). `--quick` combines with any of these and limits the review to the core reviewers (see step 2). `--minimal` combines with any of them except `--full` and limits the review to **changed lines only**: a finding counts only when a line the range adds, changes or deletes is part of its cause (see **Minimal scope** below). It changes what is reported, not which reviewers run.
 
 Give this Bash call a `timeout` of 600000: on a long history the secret scan alone can take up to 4 minutes, more than the default limit.
 
@@ -104,12 +104,24 @@ Signals: <the ## Signals section verbatim>
 <if an approved brief exists: Project brief (approved by the owner): <brief.md path> — read it first.>
 <bug-hunter, test-reviewer (and security-auditor if relevant), if checks ran: Check results (from the owner's own commands): <checks.md path>>
 <infra-config-auditor only: Deterministic scan results: <the scan section verbatim>>
+<if the context says `scope: minimal`: the minimal-scope block below>
 Read the full changed files and the code they interact with, not just the diff. Follow your output format exactly.
 ```
 
+### Minimal scope (`--minimal`)
+
+When the context says `scope: minimal`, add this block to every specialist's prompt:
+
+```
+Scope: minimal — changed lines only. Changed-line map: <lines.txt path> (one file per line: new-file line ranges; `del@N` = lines deleted just after line N; `deleted` = file removed).
+Report a finding only when at least one changed or deleted line is part of its cause: the line that introduces the defect, removes a protection, adds a call into existing code that is unsafe for it, or changes a contract other code relies on. Read surrounding and calling code for context and evidence, but do not report problems whose cause lies entirely in unchanged lines, whatever their severity. This replaces your usual rule on pre-existing issues; set `pre-existing: no`. Put a changed line in `location`, and name it in the trigger when the evidence is elsewhere.
+```
+
+Everything else is unchanged: the deterministic scan still covers the whole range, checks still run, and failing blocking checks (CHK-) still block even when the failure is outside the changed lines, because they are the owner's own commands.
+
 ## Full repository audit (`--full`)
 
-For mode `full`, this replaces steps 2 and 3. There is no diff: `prepare` split the code at HEAD into **review groups** of related files, each small enough for one reviewer to read in full (`## Full audit` in the context lists them, high-priority first; the group file has each group's files). Lockfiles, vendored, generated, minified and binary files are in no group but are still secret-scanned across the whole history (the scan ignores the repository's own `.gitattributes`, so `-diff` or `binary` can't hide a file from it). The context names every code-like file left out of the groups; tell the owner about them. Tests, config, CI and manifests are in no group either: their own specialists read them. What counts as vendored or generated is decided by paths and `.gitattributes` in the repository, so include the context's `vendored/generated` line in the size line below; if the owner says any of it is their own source, add those files to the closest group (or a new one).
+For mode `full`, this replaces steps 2 and 3 (`prepare` refuses `--full` with `--minimal`). There is no diff: `prepare` split the code at HEAD into **review groups** of related files, each small enough for one reviewer to read in full (`## Full audit` in the context lists them, high-priority first; the group file has each group's files). Lockfiles, vendored, generated, minified and binary files are in no group but are still secret-scanned across the whole history (the scan ignores the repository's own `.gitattributes`, so `-diff` or `binary` can't hide a file from it). The context names every code-like file left out of the groups; tell the owner about them. Tests, config, CI and manifests are in no group either: their own specialists read them. What counts as vendored or generated is decided by paths and `.gitattributes` in the repository, so include the context's `vendored/generated` line in the size line below; if the owner says any of it is their own source, add those files to the closest group (or a new one).
 
 **Who runs:**
 
@@ -134,9 +146,9 @@ Then continue with step 4. Give the verifier `Mode: full repository audit` inste
 
 ## 4. Verify
 
-Collect every finding of MEDIUM or higher. If there are none, skip to step 5. Otherwise dispatch `ravenwatch:finding-verifier` (same fallback rules) with the repository path, diff path, the approved brief path (if any, for accepted risks), and the complete text of every MEDIUM+ finding grouped by specialist, including CHK- findings. With more than 25 findings, split them across two or three verifier calls in parallel, keeping each specialist's findings together.
+Collect every finding of MEDIUM or higher. If there are none, skip to step 5. Otherwise dispatch `ravenwatch:finding-verifier` (same fallback rules) with the repository path, diff path, the approved brief path (if any, for accepted risks), and the complete text of every MEDIUM+ finding grouped by specialist, including CHK- findings. For a minimal-scope review, also give it `Scope: minimal` and the changed-line map path. With more than 25 findings, split them across two or three verifier calls in parallel, keeping each specialist's findings together.
 
-Apply the verifier's verdicts: drop REJECTED and MERGED duplicates, move ACCEPTED findings to an "Accepted (per brief)" list that does not count toward the verdict, use the final severities, keep UNCERTAIN findings with their "what to check" note. Add any `new:` CRITICAL findings. LOW findings skip verification; keep at most 5 of the most useful across all reviewers.
+Apply the verifier's verdicts: drop REJECTED and MERGED duplicates, drop OUT-OF-SCOPE findings (minimal scope only; count them, and list any CRITICAL ones in the report as notes that do not count toward the verdict), move ACCEPTED findings to an "Accepted (per brief)" list that does not count toward the verdict, use the final severities, keep UNCERTAIN findings with their "what to check" note. Add any `new:` CRITICAL findings. LOW findings skip verification; keep at most 5 of the most useful across all reviewers (in minimal scope, only LOW findings located on a line in the changed-line map).
 
 **Severity caps** — enforce these regardless of what an agent or the verifier reported: `test-reviewer` (TEST-) and `design-reviewer` (DES-) findings are at most MEDIUM, so they can WARN but never BLOCK. `ux-reviewer` (UX-) findings are at most HIGH, and HIGH only when a user cannot complete a core task. `privacy-reviewer` (PRIV-) findings are at most HIGH. Licence findings from `supply-chain-auditor` are at most MEDIUM. Failing blocking checks (CHK-) are HIGH and cannot be rejected or accepted away. `impact-analyzer` (IMP-) findings are uncapped: a deploy that breaks clients or destroys data blocks like any bug.
 
@@ -154,7 +166,7 @@ For deterministic scan hits: a hit is a blocking finding only if `infra-config-a
 
 ## 6. Report
 
-Write the full report to the `report draft` path printed in step 1 (it is outside `.git`, because Claude Code protects writes inside it; `mark` files the report into `.git/ravenwatch/reports/` and deletes the draft). Include: verdict, range, which specialists ran, brief status, check results (each check: pass/fail, blocking or not), the blast-radius summary (if impact-analyzer ran), accepted-per-brief findings, every surviving finding in full (title, severity, location, trigger, impact, fix, verifier note), rejected-finding count, scan results, and each specialist's `checked:` line. For a full audit, also add a **Coverage** section: every review group with its result (reviewed, or not reviewed and why), and the counts of files in no group by reason.
+Write the full report to the `report draft` path printed in step 1 (it is outside `.git`, because Claude Code protects writes inside it; `mark` files the report into `.git/ravenwatch/reports/` and deletes the draft). Include: verdict, range, scope (standard, or minimal with the number of findings dropped as out of scope), which specialists ran, brief status, check results (each check: pass/fail, blocking or not), the blast-radius summary (if impact-analyzer ran), accepted-per-brief findings, every surviving finding in full (title, severity, location, trigger, impact, fix, verifier note), rejected-finding count, scan results, and each specialist's `checked:` line. For a full audit, also add a **Coverage** section: every review group with its result (reviewed, or not reviewed and why), and the counts of files in no group by reason.
 
 Then record the verdict for the push gate:
 
@@ -172,9 +184,9 @@ This command is deliberately not pre-approved, so the owner confirms every verdi
 
 Keep the chat summary short and scannable:
 
-1. One line: verdict, range, number of files, which specialists ran. If impact-analyzer ran, add its blast-radius summary in one line. For a full audit, say how many review groups were reviewed out of how many, and how many files were in no group.
+1. One line: verdict, range, number of files, which specialists ran, and "changed lines only" for a minimal-scope review. If impact-analyzer ran, add its blast-radius summary in one line. For a full audit, say how many review groups were reviewed out of how many, and how many files were in no group.
 2. Findings, most severe first, one compact entry each: severity, area tag (`[security]`, `[loophole]`, `[bug]`, `[resilience]`, `[deps]`, `[config]`, `[impact]`, `[privacy]`, `[ux]`, `[tests]`, `[design]`, `[checks]`), title, `file:line`, one-sentence trigger → impact, one-sentence fix. Group by severity; do not repeat the full report. If there are more than 10 MEDIUM/LOW entries, show the 10 most important and say how many more are in the report.
-3. One line: how many candidate findings the verifier rejected, and how many matched the brief's accepted risks (this shows the filtering happened). If checks ran, one line with each check's result.
+3. One line: how many candidate findings the verifier rejected, how many matched the brief's accepted risks, and (minimal scope) how many were out of scope (this shows the filtering happened). If a CRITICAL finding was dropped as out of scope, name it in one line and suggest a standard review. If checks ran, one line with each check's result.
 4. Next step:
    - BLOCK → offer to fix the blocking findings now. After fixes are committed, re-run `/ravenwatch:review` with no arguments (`--since-last` cannot build on a BLOCK) and pass the previous report path to the verifier so it confirms each earlier blocking finding is resolved.
    - WARN → say pushing the reviewed commit is unlocked, and offer to fix the MEDIUM items first. If they are fixed and committed, run `/ravenwatch:review --since-last` before pushing (it builds on this WARN).

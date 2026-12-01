@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-12-01
+
+Minimal-scope reviews: `/ravenwatch:review --minimal` counts only problems the changed lines cause.
+
+- `prepare --minimal` writes a changed-line map (`lines.txt`: new-file line ranges, `del@N` for deletions, `deleted` for removed files) and adds `scope: minimal` to the context. It combines with every range option and with `--quick`. `--full --minimal` is refused, because a full audit has no diff.
+- Review skill: in minimal scope every specialist is told to report only findings with a changed or deleted line in their cause. That replaces the usual rule that keeps HIGH/CRITICAL pre-existing issues in touched code. LOW findings are kept only on mapped lines.
+- `finding-verifier` has a new verdict, `OUT-OF-SCOPE`, for findings whose cause lies entirely in unchanged lines. It checks the map itself instead of trusting the finding. Out-of-scope findings don't count toward the verdict, and a CRITICAL one is still named to the owner. Failing checks (CHK-) are never out of scope.
+- `mark` records `scope=minimal|standard` with each verdict (shown by `status`). A minimal review unlocks the push like any other.
+- Tests: new `tests/gate_minimal.sh`.
+
 ## 0.5.4 — 2026-10-29
 
 Plugin directory flags, policies and CI. No change to how reviews, the guard or the git hook behave.

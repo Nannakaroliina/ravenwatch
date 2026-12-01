@@ -49,7 +49,7 @@ A code reviewer for people who work alone. Before anything reaches GitHub, a tea
 
 | Component | What it does |
 |---|---|
-| `/ravenwatch:review` | Runs the review. Arguments: none (unpushed commits), `--since-last` (only commits since the last passing review), `--base <ref>`, `--worktree` (uncommitted changes; never unlocks a push), `--full` (audit the whole repository at HEAD, not just what changed — see below). Add `--quick` to any of these to run only the core reviewers. |
+| `/ravenwatch:review` | Runs the review. Arguments: none (unpushed commits), `--since-last` (only commits since the last passing review), `--base <ref>`, `--worktree` (uncommitted changes; never unlocks a push), `--full` (audit the whole repository at HEAD, not just what changed — see below). Add `--quick` to any of these to run only the core reviewers, and `--minimal` (not with `--full`) to count only problems the changed lines cause — see below. |
 | `/ravenwatch:init-brief` | Drafts the project brief from your repo (stack, commands, routes, data), asks you a few questions, and asks you to approve it. `--update` edits an existing brief, e.g. to accept a risk permanently. |
 | `/ravenwatch:install-git-hook` | Installs the git `pre-push` hook in the current repo. This hook is the real gate: git hands it the exact commits being pushed, it asks the remote what it already has, and it requires every new commit to be covered by a PASS, WARN or owner-accepted review. Works for pushes from Claude, the terminal or any app. `--uninstall` removes it. |
 | 12 agents | The eleven specialists above plus `finding-verifier`. All are read-only and never run your code; only the checks you approve in the brief are run. |
@@ -125,6 +125,17 @@ Optional: if [gitleaks](https://github.com/gitleaks/gitleaks) or `osv-scanner` i
 If you deliberately want to push despite a BLOCK, tell Claude you accept the risk; it records your reason. Confirmed leaked credentials can't be accepted this way — rotate them first. A verdict can't unlock a push while the secret scan has likely-real hits, unless you confirm they aren't credentials (`--secrets-cleared`). Nor can it while the secret scan ran out of time on a large history, unless you confirm the range is clean (`--scan-incomplete-accepted`, ideally after running gitleaks over the full history).
 
 Each reviewed commit keeps its own verdict, so you can review two branches and push both. Only a reviewed commit can be pushed as a new branch or tag tip.
+
+## Reviewing only the changed lines
+
+`/ravenwatch:review --minimal` keeps the review to the lines you changed. Use it for small fixes in an older codebase, where a normal review keeps raising serious issues that were already there in the code around your change.
+
+- `prepare --minimal` writes a **changed-line map** (`lines.txt` in the run directory): for each changed file, the line ranges the range adds or changes, and where lines were deleted.
+- Reviewers still read the surrounding and calling code, but report a finding only when a changed or deleted line is part of its cause: it introduces the defect, removes a protection, adds a call into existing code that is unsafe for it, or changes a contract other code depends on. A problem that lies entirely in unchanged code is left out, however serious it is. A normal review would still report it if it is HIGH or CRITICAL and in a file you touched.
+- The verifier checks each finding against the map and marks the rest out of scope. The report gives the count, and Claude names any CRITICAL one it set aside and suggests a normal review.
+- The secret scan, sensitive-file checks and your brief's checks work as in a normal review. A failing blocking check still blocks.
+- A minimal review unlocks the push like any other. The verdict records `scope: minimal`, and `status` shows it.
+- It combines with no arguments, `--since-last`, `--base`, `--worktree` and `--quick`. `--full` has no diff, so `--full --minimal` is refused.
 
 ## Reviewing the whole repository
 
