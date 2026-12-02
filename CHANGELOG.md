@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.1 — 2026-12-02
+
+Fixes from the review of 0.6.0.
+
+- Changed-line map:
+  - Every changed file now has an entry. A file git takes for binary (a NUL byte, or a `-diff` attribute on git older than 2.42), a mode-only change and an added empty file are `whole file changed`; a deleted empty file is `deleted`. 0.6.0 left them out, so a minimal review could rule findings in them out of scope.
+  - The diff prefixes are pinned (`--src-prefix=a/ --dst-prefix=b/`), so `diff.mnemonicPrefix`, `diff.noprefix` or `diff.srcPrefix`/`dstPrefix` in the owner's config can't change the map's paths.
+  - Long lines are read in pieces, like the secret scan, instead of whole.
+  - After a hunk, nothing is read as a file header until the next `diff --git` line, deleted-file hunks included.
+- Review skill and verifier: a file marked whole-file, or a changed file missing from the map, is wholly in scope; a renamed file counts as wholly changed. Reviewers list HIGH and CRITICAL problems they come across outside the changed lines under `out of scope:`, and Claude names each to the owner. 0.6.0 promised to name CRITICAL ones, but told reviewers not to report them.
+- `mark` no longer prints "standard review, changed lines only" for a minimal review. In `--worktree --minimal`, the untracked-files note says the map doesn't cover them.
+- Tests: `tests/gate_minimal.sh` now has added and deleted lines that git prints like file headers, binary, empty, mode-only and deleted-empty changes, and the diff prefix settings. The 0.6.0 header test could not fail.
+
+## 0.6.0 — 2026-12-01
+
+Minimal-scope reviews: `/ravenwatch:review --minimal` counts only problems the changed lines cause.
+
+- `prepare --minimal` writes a changed-line map (`lines.txt`: new-file line ranges, `del@N` for deletions, `deleted` for removed files) and adds `scope: minimal` to the context. It combines with every range option and with `--quick`. `--full --minimal` is refused, because a full audit has no diff.
+- Review skill: in minimal scope every specialist is told to report only findings with a changed or deleted line in their cause. That replaces the usual rule that keeps HIGH/CRITICAL pre-existing issues in touched code. LOW findings are kept only on mapped lines.
+- `finding-verifier` has a new verdict, `OUT-OF-SCOPE`, for findings whose cause lies entirely in unchanged lines. It checks the map itself instead of trusting the finding. Out-of-scope findings don't count toward the verdict, and a CRITICAL one is still named to the owner. Failing checks (CHK-) are never out of scope.
+- `mark` records `scope=minimal|standard` with each verdict (shown by `status`). A minimal review unlocks the push like any other.
+- Tests: new `tests/gate_minimal.sh`.
+
 ## 0.5.4 — 2026-10-29
 
 Plugin directory flags, policies and CI. No change to how reviews, the guard or the git hook behave.

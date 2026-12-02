@@ -3,9 +3,11 @@
 deterministic secret/risk scan, and records review verdicts for the push gate.
 
 Subcommands
-  prepare [--base REF] [--since-last] [--worktree] [--full] [--quick]
+  prepare [--base REF] [--since-last] [--worktree] [--full] [--quick] [--minimal]
       Decide the review range, write diff + file list + context to a new run
       directory, run the secret/risk scan, and print a context summary.
+      --minimal also writes the changed-line map (lines.txt) for a review
+      limited to problems the changed lines cause.
   mark --verdict pass|warn|block|accepted [--run ID] [--report PATH] [--note TEXT]
       Record the verdict of a prepared run for the push gates. Refuses if HEAD
       moved since prepare; worktree runs are logged but never unlock a push.
@@ -400,6 +402,9 @@ def decide_range(args, sdir):
     run is marked. With --since-last it chains back to the previous passing review."""
     if args.worktree:
         return "HEAD", "uncommitted changes (staged + unstaged) vs HEAD", "worktree", ""
+    if args.full and args.minimal:
+        raise RuntimeError("--minimal reviews only the changed lines, and --full has no diff to take them from; "
+                           "use one or the other")
     if args.full:
         return empty_tree(), "entire repository at HEAD (full audit)", "full", empty_tree()
     if args.base:
@@ -713,6 +718,75 @@ def scan_added_lines(lines, commit_label=None):
 # --------------------------------------------------------------------- prepare
 
 
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+LINE_MAP_MAX_RANGES = 200  # more than this in one file: its whole diff counts as changed
+
+
+def _strip_diff_prefix(name, prefix):
+    """`b/src/x.py` → `src/x.py`, keeping git's quoting of unusual names (`"b/a\\tb"` → `"a\\tb"`), so the
+    path reads the same as in files.txt."""
+    if name.startswith('"' + prefix):
+        return '"' + name[len(prefix) + 1:]
+    return name[len(prefix):] if name.startswith(prefix) else name
+
+
+WHOLE_FILE = "whole file changed (binary, mode-only or empty change)"
+
+
+def write_line_map(path, lines, changed):
+    """Write the changed lines of a `-U0` diff, one file per line: `<path>\\t<ranges>`. A range is the new
+    side's line numbers (`12-18`, `40`); `del@30` is a deletion just after line 30 of the new file (`del@0`:
+    at the top); a removed file is `deleted`.
+    changed: the range's (status, path) pairs from `--name-status`. Every one of them gets an entry, so a
+    change the diff shows without hunks (a file git takes for binary, a mode change, an empty file) is in
+    the map as a whole-file change instead of missing from it. Returns the number of files written."""
+    files, order = {}, []
+    in_header, old, current = False, None, None
+
+    def entry(name):
+        if name not in files:
+            files[name] = []
+            order.append(name)
+        return files[name]
+
+    for line in lines:
+        if line.startswith("diff --git "):
+            in_header, old, current = True, None, None
+        # git ends a header name that has a space with a tab; a name that really ends in a tab is quoted.
+        elif in_header and line.startswith("--- "):
+            old = line[4:].rstrip("\t")
+        elif in_header and line.startswith("+++ "):
+            new = line[4:].rstrip("\t")
+            if new == "/dev/null":
+                entry(_strip_diff_prefix(old or "", "a/")).append("deleted")
+                current = None
+            else:
+                current = _strip_diff_prefix(new, "b/")
+                entry(current)
+        elif line.startswith("@@ "):
+            # Hunk headers start at column 0; content lines start with +, - or a space, so they never match.
+            # After the first one, nothing until the next `diff --git` is a header.
+            in_header = False
+            m = HUNK.match(line)
+            if m and current is not None:
+                start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+                files[current].append(f"del@{start}" if count == 0 else
+                                      str(start) if count == 1 else f"{start}-{start + count - 1}")
+    for status, name in changed:
+        ranges = entry(name)
+        if not ranges:
+            ranges.append("deleted" if status == "D" else WHOLE_FILE)
+    with open(path, "w", encoding="utf-8") as fh:
+        for name in order:
+            ranges = files[name]
+            if len(ranges) > LINE_MAP_MAX_RANGES:
+                text = f"many ({len(ranges)} ranges): treat the file's whole diff as changed"
+            else:
+                text = ",".join(ranges)
+            fh.write(f"{name}\t{text}\n")
+    return len(order)
+
+
 def cmd_prepare(args):
     top = git("rev-parse", "--show-toplevel")
     os.chdir(top)
@@ -769,6 +843,18 @@ def cmd_prepare(args):
         parts = line.split("\t")
         if len(parts) >= 2:
             files.append((parts[0], parts[-1]))
+
+    # Minimal scope: the exact lines the range changes, so reviewers and the verifier can tell whether a
+    # finding's cause is in them. The prefixes are pinned so the owner's diff.mnemonicPrefix, diff.noprefix
+    # or diff.srcPrefix/dstPrefix can't change the paths, and long lines are read in pieces (only headers
+    # and hunk lines matter here).
+    lines_path = None
+    if args.minimal:
+        lines_path = os.path.join(cur, "lines.txt")
+        write_line_map(lines_path, git_lines(*ATTR_FREE, "diff", *(["HEAD"] if mode == "worktree" else [base, "HEAD"]),
+                                             "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                             "--src-prefix=a/", "--dst-prefix=b/", "-U0", max_line=MAX_SCAN_LINE),
+                       files)
     added_lines, deleted_lines = 0, 0
     sizes = {}
     for line in numstat.splitlines():
@@ -892,10 +978,16 @@ def cmd_prepare(args):
     if mode == "worktree":
         untracked = git("ls-files", "--others", "--exclude-standard")
         if untracked:
-            out.append("- note: untracked files are not in the diff; read them directly if relevant: "
-                       + ", ".join(untracked.splitlines()[:20]))
+            out.append("- note: untracked files are not in the diff"
+                       + (" or the changed-line map, so a minimal review doesn't cover them (`git add` them first)"
+                          if lines_path else "")
+                       + "; read them directly if relevant: " + ", ".join(untracked.splitlines()[:20]))
     out.append(f"- local scanners available: {', '.join(tools) if tools else 'none'}")
     out.append(f"- profile: {'quick (core security/bug/loophole reviewers only)' if args.quick else 'standard'}")
+    if lines_path:
+        out.append(f"- scope: minimal — only problems the changed lines cause count; changed-line map: {lines_path}")
+    else:
+        out.append("- scope: standard")
     out.append("")
     out.append("## Files by category")
     for c in ["code", "test", "manifest", "config", "ci", "container", "iac", "secret-file", "docs", "asset", "other"]:
@@ -1047,7 +1139,8 @@ def cmd_prepare(args):
         f"brief_sha={sha256_bytes(approved_data) if approved_data is not None else ''}",
         f"blocking_checks={','.join(blocking)}",
         f"head={head}", f"diff_base={base}", f"base={covered_base}", f"mode={mode}", f"range={label}",
-        f"likely_secrets={likely}", f"profile={'quick' if args.quick else 'standard'}", f"draft_dir={draft_dir}",
+        f"likely_secrets={likely}", f"profile={'quick' if args.quick else 'standard'}",
+        f"scope={'minimal' if args.minimal else 'standard'}", f"draft_dir={draft_dir}",
         f"scan_incomplete={1 if scan['cut'] else 0}", f"head_scan_incomplete={1 if scan.get('tree_cut') else 0}",
     ])
     write_kv_atomic(os.path.join(sdir, "runs", "latest"), [run_id])
@@ -1179,6 +1272,7 @@ def cmd_mark(args):
         f"mode={prepared.get('mode', '')}",
         f"range={prepared.get('range', '')}",
         f"profile={prepared.get('profile', 'standard')}",
+        f"scope={prepared.get('scope', 'standard')}",
         f"verdict={args.verdict}",
         f"reviewed_at={_dt.datetime.now().astimezone().isoformat(timespec='seconds')}",
         f"run={run_id}",
@@ -1213,8 +1307,11 @@ def cmd_mark(args):
         except OSError:
             pass
     remove_draft_dir(prepared.get("draft_dir", ""))
-    print(f"recorded verdict '{args.verdict}' for {head[:8]} ({prepared.get('range', '')}, "
-          f"{prepared.get('profile', 'standard')} review)")
+    # "standard" names both a profile and a scope, so it is only said when both are standard.
+    kind = [f"{prepared.get('profile', 'standard')} review"]
+    if prepared.get("scope") == "minimal":
+        kind = (["quick review"] if prepared.get("profile") == "quick" else []) + ["changed lines only"]
+    print(f"recorded verdict '{args.verdict}' for {head[:8]} ({prepared.get('range', '')}, {', '.join(kind)})")
     report_line = next((l for l in lines if l.startswith("report=")), None)
     if report_line:
         print(f"report stored at {report_line[len('report='):]}")
@@ -1961,6 +2058,8 @@ def main():
     p.add_argument("--full", action="store_true")
     p.add_argument("--quick", action="store_true",
                    help="only the core reviewers (bugs, security, loopholes, plus config/dependency checks)")
+    p.add_argument("--minimal", action="store_true",
+                   help="minimal scope: only problems the changed lines cause count (writes a changed-line map)")
     m = command("mark")
     m.add_argument("--verdict", required=True, choices=list(ALLOWED) + ["block"], action=Once)
     m.add_argument("--run", help="run id printed by prepare (default: the most recent run)", action=Once)

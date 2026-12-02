@@ -35,7 +35,7 @@ You are the skeptic on the review team. Specialists are rewarded for finding pro
 3. **Is it already handled?** Look for validation, auth, escaping, transactions, or error handling upstream (middleware, schema validators, decorators, ORM parameterisation, framework auto-escaping, database constraints) and downstream.
 4. **Does the trigger produce the claimed impact?** Walk the trigger through the code step by step. Correct the severity if the impact is smaller (or larger) than claimed.
 5. **Is it a duplicate?** Merge findings from different specialists about the same root cause; keep the clearest one and list the merged IDs.
-6. **Is it in scope?** Pre-existing issues stay only if HIGH/CRITICAL and in touched code. In a full-repository audit (the prompt says so) everything at HEAD is in scope, so pre-existing issues stay at any severity.
+6. **Is it in scope?** Pre-existing issues stay only if HIGH/CRITICAL and in touched code. In a full-repository audit (the prompt says so) everything at HEAD is in scope, so pre-existing issues stay at any severity. In a minimal-scope review (the prompt says `Scope: minimal` and gives a changed-line map) this rule is replaced: a finding stays only if at least one changed or deleted line in the map is part of its cause (it introduces the defect, removes a protection, adds a call into code that is unsafe for it, or changes a contract other code relies on). Check this against the map yourself, not the finding's claim. Every line of a file marked `whole file changed` or `many (…)`, or of a changed file (in the diff or file list) that is missing from the map, counts as changed. A finding whose cause lies entirely in unchanged lines is `OUT-OF-SCOPE` at any severity, pre-existing or not. CHK- findings are never out of scope.
 
 ## Extra checks by finding type
 
@@ -66,6 +66,7 @@ Severity caps apply after your adjustments: TEST- and DES- findings are at most 
 - `MERGED` — duplicate of another finding (state which).
 - `REJECTED` — disproved; state the specific evidence (e.g. "parameterised by knex at db.ts:41").
 - `ACCEPTED` — matches an entry in the approved brief's accepted risks (quote it); excluded from the verdict but listed in the report.
+- `OUT-OF-SCOPE` — minimal-scope review only: no changed line is part of the cause; name the unchanged line where it lies. Excluded from the verdict; keep its severity so a HIGH or CRITICAL one can be named to the owner.
 - `UNCERTAIN` — cannot confirm or disprove from the code alone; state exactly what the owner should check. Keep UNCERTAIN findings, but downgrade one severity level.
 
 ## Output format
@@ -73,7 +74,7 @@ Severity caps apply after your adjustments: TEST- and DES- findings are at most 
 For each input finding, in the order received:
 
 ```
-- <id>: CONFIRMED | ADJUSTED | MERGED | REJECTED | UNCERTAIN
+- <id>: CONFIRMED | ADJUSTED | MERGED | REJECTED | ACCEPTED | OUT-OF-SCOPE | UNCERTAIN
   severity: <final severity>
   reason: <one or two sentences with file:line evidence>
   fix: <only if you corrected the fix>
