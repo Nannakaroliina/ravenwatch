@@ -130,9 +130,10 @@ Each reviewed commit keeps its own verdict, so you can review two branches and p
 
 `/ravenwatch:review --minimal` keeps the review to the lines you changed. Use it for small fixes in an older codebase, where a normal review keeps raising serious issues that were already there in the code around your change.
 
-- `prepare --minimal` writes a **changed-line map** (`lines.txt` in the run directory): for each changed file, the line ranges the range adds or changes, and where lines were deleted.
+- `prepare --minimal` writes a **changed-line map** (`lines.txt` in the run directory): for each changed file, the line ranges the range adds or changes, and where lines were deleted. A change with no text lines to point at (a file git takes for binary, a mode change, an empty file) counts as changing the whole file, and so does a rename.
 - Reviewers still read the surrounding and calling code, but report a finding only when a changed or deleted line is part of its cause: it introduces the defect, removes a protection, adds a call into existing code that is unsafe for it, or changes a contract other code depends on. A problem that lies entirely in unchanged code is left out, however serious it is. A normal review would still report it if it is HIGH or CRITICAL and in a file you touched.
-- The verifier checks each finding against the map and marks the rest out of scope. The report gives the count, and Claude names any CRITICAL one it set aside and suggests a normal review.
+- The verifier checks each finding against the map and marks the rest out of scope. Reviewers don't hunt for problems outside the changed lines, but list any HIGH or CRITICAL one they come across. The report gives the count, and Claude names each HIGH or CRITICAL problem it set aside and suggests a normal review.
+- In `--worktree --minimal`, untracked files aren't in the map; `git add` them first.
 - The secret scan, sensitive-file checks and your brief's checks work as in a normal review. A failing blocking check still blocks.
 - A minimal review unlocks the push like any other. The verdict records `scope: minimal`, and `status` shows it.
 - It combines with no arguments, `--since-last`, `--base`, `--worktree` and `--quick`. `--full` has no diff, so `--full --minimal` is refused.

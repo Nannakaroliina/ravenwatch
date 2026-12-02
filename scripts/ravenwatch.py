@@ -730,11 +730,16 @@ def _strip_diff_prefix(name, prefix):
     return name[len(prefix):] if name.startswith(prefix) else name
 
 
-def write_line_map(path, lines):
+WHOLE_FILE = "whole file changed (binary, mode-only or empty change)"
+
+
+def write_line_map(path, lines, changed):
     """Write the changed lines of a `-U0` diff, one file per line: `<path>\\t<ranges>`. A range is the new
     side's line numbers (`12-18`, `40`); `del@30` is a deletion just after line 30 of the new file (`del@0`:
-    at the top); a removed file is `deleted`. Binary changes have no lines and are left out.
-    Returns the number of files written."""
+    at the top); a removed file is `deleted`.
+    changed: the range's (status, path) pairs from `--name-status`. Every one of them gets an entry, so a
+    change the diff shows without hunks (a file git takes for binary, a mode change, an empty file) is in
+    the map as a whole-file change instead of missing from it. Returns the number of files written."""
     files, order = {}, []
     in_header, old, current = False, None, None
 
@@ -758,21 +763,26 @@ def write_line_map(path, lines):
             else:
                 current = _strip_diff_prefix(new, "b/")
                 entry(current)
-        elif line.startswith("@@ ") and current is not None:
+        elif line.startswith("@@ "):
             # Hunk headers start at column 0; content lines start with +, - or a space, so they never match.
+            # After the first one, nothing until the next `diff --git` is a header.
             in_header = False
             m = HUNK.match(line)
-            if m:
+            if m and current is not None:
                 start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
                 files[current].append(f"del@{start}" if count == 0 else
                                       str(start) if count == 1 else f"{start}-{start + count - 1}")
+    for status, name in changed:
+        ranges = entry(name)
+        if not ranges:
+            ranges.append("deleted" if status == "D" else WHOLE_FILE)
     with open(path, "w", encoding="utf-8") as fh:
         for name in order:
             ranges = files[name]
             if len(ranges) > LINE_MAP_MAX_RANGES:
                 text = f"many ({len(ranges)} ranges): treat the file's whole diff as changed"
             else:
-                text = ",".join(ranges) or "no text lines (mode change or empty file)"
+                text = ",".join(ranges)
             fh.write(f"{name}\t{text}\n")
     return len(order)
 
@@ -828,19 +838,23 @@ def cmd_prepare(args):
                 "--format=commit %H%n%s%n", rng,
                 "--", ".", *(f":(exclude,glob)**/{p}" for p in LOCKFILES)))
 
-    # Minimal scope: the exact lines the range changes, so reviewers and the verifier can tell whether a
-    # finding's cause is in them.
-    lines_path = None
-    if args.minimal:
-        lines_path = os.path.join(cur, "lines.txt")
-        write_line_map(lines_path, git_lines(*ATTR_FREE, "diff", *(["HEAD"] if mode == "worktree" else [base, "HEAD"]),
-                                             "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0"))
-
     files = []
     for line in names.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
             files.append((parts[0], parts[-1]))
+
+    # Minimal scope: the exact lines the range changes, so reviewers and the verifier can tell whether a
+    # finding's cause is in them. The prefixes are pinned so the owner's diff.mnemonicPrefix, diff.noprefix
+    # or diff.srcPrefix/dstPrefix can't change the paths, and long lines are read in pieces (only headers
+    # and hunk lines matter here).
+    lines_path = None
+    if args.minimal:
+        lines_path = os.path.join(cur, "lines.txt")
+        write_line_map(lines_path, git_lines(*ATTR_FREE, "diff", *(["HEAD"] if mode == "worktree" else [base, "HEAD"]),
+                                             "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                             "--src-prefix=a/", "--dst-prefix=b/", "-U0", max_line=MAX_SCAN_LINE),
+                       files)
     added_lines, deleted_lines = 0, 0
     sizes = {}
     for line in numstat.splitlines():
@@ -964,8 +978,10 @@ def cmd_prepare(args):
     if mode == "worktree":
         untracked = git("ls-files", "--others", "--exclude-standard")
         if untracked:
-            out.append("- note: untracked files are not in the diff; read them directly if relevant: "
-                       + ", ".join(untracked.splitlines()[:20]))
+            out.append("- note: untracked files are not in the diff"
+                       + (" or the changed-line map, so a minimal review doesn't cover them (`git add` them first)"
+                          if lines_path else "")
+                       + "; read them directly if relevant: " + ", ".join(untracked.splitlines()[:20]))
     out.append(f"- local scanners available: {', '.join(tools) if tools else 'none'}")
     out.append(f"- profile: {'quick (core security/bug/loophole reviewers only)' if args.quick else 'standard'}")
     if lines_path:
@@ -1291,9 +1307,11 @@ def cmd_mark(args):
         except OSError:
             pass
     remove_draft_dir(prepared.get("draft_dir", ""))
-    print(f"recorded verdict '{args.verdict}' for {head[:8]} ({prepared.get('range', '')}, "
-          f"{prepared.get('profile', 'standard')} review"
-          + (", changed lines only" if prepared.get("scope") == "minimal" else "") + ")")
+    # "standard" names both a profile and a scope, so it is only said when both are standard.
+    kind = [f"{prepared.get('profile', 'standard')} review"]
+    if prepared.get("scope") == "minimal":
+        kind = (["quick review"] if prepared.get("profile") == "quick" else []) + ["changed lines only"]
+    print(f"recorded verdict '{args.verdict}' for {head[:8]} ({prepared.get('range', '')}, {', '.join(kind)})")
     report_line = next((l for l in lines if l.startswith("report=")), None)
     if report_line:
         print(f"report stored at {report_line[len('report='):]}")
